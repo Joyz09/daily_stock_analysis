@@ -1,0 +1,208 @@
+name: Custom Desktop Build (Scrapling Lightweight)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Semver version label for packaged desktop artifacts'
+        required: false
+        default: '3.35.1-scrapling'
+        type: string
+      build_windows:
+        description: 'Also build Windows x64 NSIS installer'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  desktop-macos-arm64:
+    name: Desktop Build (macOS arm64 ad-hoc)
+    runs-on: macos-15
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VERSION_LABEL: ${{ inputs.version_label }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Export build metadata
+        shell: bash
+        run: |
+          echo "DSA_WEB_VERSION=${VERSION_LABEL}" >> "$GITHUB_ENV"
+          echo "DSA_WEB_REVISION=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: |
+            apps/dsa-web/package-lock.json
+            apps/dsa-desktop/package-lock.json
+
+      - name: Verify lightweight Scrapling deps (no browser kernels)
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          req = Path("requirements.txt").read_text(encoding="utf-8").lower()
+          for forbidden in ("playwright", "patchright", "browserforge"):
+              assert forbidden not in req, f"Unexpected browser dependency in requirements.txt: {forbidden}"
+          print("Lightweight requirements check passed.")
+          PY
+
+      - name: Sync desktop app version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/dsa-desktop
+          npm version "${VERSION_LABEL}" --no-git-tag-version --allow-same-version
+          node -e "const pkg = require('./package.json'); console.log('desktop version:', pkg.version);"
+
+      - name: Cache Electron binaries
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/electron
+          key: electron-macos-arm64-${{ hashFiles('apps/dsa-desktop/package-lock.json') }}
+          restore-keys: |
+            electron-macos-arm64-
+
+      - name: Disable Spotlight indexing (prevents hdiutil Resource busy)
+        run: sudo mdutil -a -i off || true
+
+      - name: Build backend & desktop package (macOS arm64)
+        env:
+          DSA_MAC_ARCH: arm64
+        run: bash scripts/build-all-macos.sh
+
+      - name: Ad-hoc sign macOS app (Apple Silicon) and repackage DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          app_candidates=(apps/dsa-desktop/dist/mac*/"Daily Stock Analysis.app")
+          shopt -u nullglob
+          if [[ "${#app_candidates[@]}" -ne 1 ]]; then
+            echo "ERROR: expected 1 macOS app bundle, found ${#app_candidates[@]}" >&2
+            exit 1
+          fi
+          app_bundle="${app_candidates[0]}"
+
+          # Sign inner Mach-O libraries/executables (e.g., PyInstaller & curl_cffi binaries) bottom-up first,
+          # then nested frameworks/helpers, then the outer .app bundle so Apple Silicon AMFI/Gatekeeper sees a valid ad-hoc seal.
+          while IFS= read -r -d '' bin_file; do
+            if file -b "${bin_file}" | grep -q "Mach-O"; then
+              codesign --force --sign - "${bin_file}"
+            fi
+          done < <(find "${app_bundle}/Contents" -type f -print0)
+
+          while IFS= read -r -d '' nested_bundle; do
+            codesign --force --sign - "${nested_bundle}"
+          done < <(find "${app_bundle}/Contents" -depth \( -name "*.framework" -o -name "*.app" -o -name "*.xpc" \) -print0)
+
+          codesign --force --sign - "${app_bundle}"
+          codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+
+          stage_dir="$(mktemp -d "${RUNNER_TEMP}/dsa-adhoc-dmg.XXXXXX")"
+          cp -R "${app_bundle}" "${stage_dir}/Daily Stock Analysis.app"
+          ln -s /Applications "${stage_dir}/Applications"
+          mkdir -p dist/release-assets
+          out_dmg="dist/release-assets/daily-stock-analysis-macos-arm64-${VERSION_LABEL}.dmg"
+          hdiutil create -volname "Daily Stock Analysis" -srcfolder "${stage_dir}" -ov -format UDZO "${out_dmg}"
+          rm -rf "${stage_dir}"
+          ls -lh "${out_dmg}"
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v6
+        with:
+          retention-days: 14
+          name: desktop-macos-arm64-${{ inputs.version_label }}
+          path: dist/release-assets/*.dmg
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Desktop Build (Windows x64)
+    if: ${{ inputs.build_windows }}
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VERSION_LABEL: ${{ inputs.version_label }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Export build metadata
+        shell: bash
+        run: |
+          echo "DSA_WEB_VERSION=${VERSION_LABEL}" >> "$GITHUB_ENV"
+          echo "DSA_WEB_REVISION=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: |
+            apps/dsa-web/package-lock.json
+            apps/dsa-desktop/package-lock.json
+
+      - name: Sync desktop app version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/dsa-desktop
+          npm version "${VERSION_LABEL}" --no-git-tag-version --allow-same-version
+          node -e "const pkg = require('./package.json'); console.log('desktop version:', pkg.version);"
+
+      - name: Cache Electron binaries
+        uses: actions/cache@v5
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: electron-windows-x64-${{ hashFiles('apps/dsa-desktop/package-lock.json') }}
+          restore-keys: |
+            electron-windows-x64-
+
+      - name: Build backend & desktop package (Windows x64)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+
+      - name: Prepare Windows installer artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$(ls -t apps/dsa-desktop/dist/*.exe | head -n 1)"
+          test -n "${installer}"
+          mkdir -p dist/release-assets
+          cp "${installer}" "dist/release-assets/daily-stock-analysis-windows-x64-${VERSION_LABEL}.exe"
+          ls -lh dist/release-assets/*.exe
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          retention-days: 14
+          name: desktop-windows-x64-${{ inputs.version_label }}
+          path: dist/release-assets/*.exe
+          if-no-files-found: error

@@ -66,6 +66,11 @@ if (-not (Test-PythonCode -Python $pythonBin -Code "import orjson")) {
   throw 'orjson is not importable after installing requirements.'
 }
 
+Write-Host 'Checking Scrapling Selector and curl_cffi availability...'
+if (-not (Test-PythonCode -Python $pythonBin -Code "from scrapling.parser import Selector; import curl_cffi.requests")) {
+  throw 'scrapling.parser or curl_cffi.requests is not importable after installing requirements.'
+}
+
 Write-Host 'Checking fin_primitives availability...'
 if (-not (Test-PythonCode -Python $pythonBin -Code "import fin_primitives")) {
   throw 'fin_primitives is not importable after installing requirements.'
@@ -95,6 +100,11 @@ $hiddenImports = @(
   'json_repair',
   'orjson',
   'fin_primitives',
+  'src.scrapling_fetcher',
+  'scrapling',
+  'scrapling.parser',
+  'curl_cffi',
+  'curl_cffi.requests',
   'tiktoken',
   'tiktoken_ext',
   'tiktoken_ext.openai_public',
@@ -154,7 +164,9 @@ $pyInstallerArgs = @(
   '--collect-all', 'py_mini_racer',
   '--collect-all', 'fin_primitives',
   '--collect-all', 'src.services.screening',
-  '--collect-all', 'futu'
+  '--collect-all', 'futu',
+  '--collect-all', 'scrapling',
+  '--collect-all', 'curl_cffi'
 )
 $pyInstallerArgs += $hiddenImportArgs
 $pyInstallerArgs += 'main.py'
@@ -178,7 +190,7 @@ if (-not (Test-Path $packagedEntry)) {
 }
 $previousProbe = $env:DSA_PACKAGED_IMPORT_PROBE
 try {
-  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'src.agent.factory', 'fin_primitives')) {
+  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'src.agent.factory', 'fin_primitives', 'src.scrapling_fetcher', 'scrapling.parser', 'curl_cffi.requests')) {
     $env:DSA_PACKAGED_IMPORT_PROBE = $module
     $probeProcess = Start-Process -FilePath $packagedEntry -Wait -PassThru -WindowStyle Hidden
     if ($probeProcess.ExitCode -ne 0) {

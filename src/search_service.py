@@ -205,8 +205,16 @@ def _get_with_retry(
 
 def fetch_url_content(url: str, timeout: int = 5) -> str:
     """
-    获取 URL 网页正文内容 (使用 newspaper3k)
+    获取 URL 网页正文内容 (优先使用轻量 Scrapling Selector，失败后回退 newspaper3k)
     """
+    try:
+        from src.scrapling_fetcher import fetch_article_text
+        scrapling_text = fetch_article_text(url, timeout=timeout, max_chars=1500)
+        if scrapling_text and len(scrapling_text.strip()) >= 40:
+            return scrapling_text.strip()[:1500]
+    except Exception as e:
+        logger.debug("Scrapling extract failed for %s: %s", url, e)
+
     try:
         # 配置 newspaper3k
         config = Config()
@@ -2261,6 +2269,97 @@ class SearXNGSearchProvider(BaseSearchProvider):
         )
 
 
+class ScraplingFinanceProvider(BaseSearchProvider):
+    """Lightweight Scrapling Selector + curl_cffi provider for compliant finance portals."""
+
+    def __init__(self, enabled: bool = False):
+        super().__init__([], "ScraplingFinance")
+        self._enabled = bool(enabled)
+
+    @property
+    def is_available(self) -> bool:
+        return self._enabled
+
+    def _do_search(
+        self,
+        query: str,
+        api_key: str,
+        max_results: int,
+        days: int = 7,
+    ) -> SearchResponse:
+        """Implement BaseSearchProvider abstract hook without requiring an API key."""
+        del api_key
+        return self.search(query, max_results=max_results, days=days)
+
+    def search(
+        self,
+        query: str,
+        max_results: int = 5,
+        days: int = 7,
+        stock_code: str = "",
+        stock_name: str = "",
+    ) -> SearchResponse:
+        """Fetch latest announcements and headlines from public Chinese finance portals."""
+        start_time = time.time()
+        if not self._enabled:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message="Scrapling finance provider is disabled",
+                search_time=0.0,
+            )
+
+        try:
+            from src.scrapling_fetcher import search_public_finance_news
+            raw_items = search_public_finance_news(
+                query,
+                stock_code=stock_code,
+                stock_name=stock_name,
+                max_results=max_results,
+                days=days,
+            )
+            results = [
+                SearchResult(
+                    title=str(item.get("title") or "").strip(),
+                    snippet=str(item.get("snippet") or "").strip(),
+                    url=str(item.get("url") or "").strip(),
+                    source=str(item.get("source") or self.name).strip(),
+                    published_date=item.get("published_date"),
+                )
+                for item in raw_items
+                if item.get("title") and item.get("url")
+            ]
+            response = SearchResponse(
+                query=query,
+                results=results,
+                provider=self.name,
+                success=True,
+                search_time=time.time() - start_time,
+            )
+            response.mark_retrieved()
+            logger.info(
+                "[%s] Search '%s' succeeded, %s results in %.2fs",
+                self.name,
+                query,
+                len(results),
+                response.search_time,
+            )
+            return response
+        except Exception as exc:
+            elapsed = time.time() - start_time
+            logger.warning("[%s] Search failed: %s", self.name, exc)
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=str(exc),
+                search_time=elapsed,
+            )
+
+
 class SearchService:
     """
     搜索服务
@@ -2438,6 +2537,8 @@ class SearchService:
         searxng_timeout_seconds: Optional[int] = None,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
+        scrapling_finance_enabled: bool = False,
+        scrapling_enrich_enabled: bool = False,
     ):
         """
         初始化搜索服务
@@ -2453,7 +2554,11 @@ class SearchService:
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
+            scrapling_finance_enabled: 是否启用轻量 Scrapling 财经公开门户源
+            scrapling_enrich_enabled: 是否对短摘要结果使用 Scrapling 提取正文片段
         """
+        self.scrapling_finance_enabled = bool(scrapling_finance_enabled)
+        self.scrapling_enrich_enabled = bool(scrapling_enrich_enabled)
         self._constructor_kwargs: Dict[str, Any] = {
             "bocha_keys": list(bocha_keys or []),
             "tavily_keys": list(tavily_keys or []),
@@ -2466,6 +2571,8 @@ class SearchService:
             "searxng_timeout_seconds": searxng_timeout_seconds,
             "news_max_age_days": int(news_max_age_days),
             "news_strategy_profile": news_strategy_profile,
+            "scrapling_finance_enabled": self.scrapling_finance_enabled,
+            "scrapling_enrich_enabled": self.scrapling_enrich_enabled,
         }
         self._providers: List[BaseSearchProvider] = []
         self.news_max_age_days = max(1, news_max_age_days)
@@ -2528,6 +2635,11 @@ class SearchService:
                 logger.info("Configured SearXNG search with %s self-hosted instance(s)", len(searxng_base_urls))
             else:
                 logger.info("Enabled SearXNG public instance auto-discovery mode")
+
+        # 8. ScraplingFinance (compliant public Chinese financial portals, no browser kernel)
+        if self.scrapling_finance_enabled:
+            self._providers.append(ScraplingFinanceProvider(enabled=True))
+            logger.info("Configured ScraplingFinance public portal search provider")
 
         if not self._providers:
             logger.warning("No search capability configured; news search will be unavailable")
@@ -4240,6 +4352,45 @@ class SearchService:
             if cache_owner and cache_event is not None:
                 self._release_cache_fill(cache_key, cache_event)
 
+    def _enrich_response_with_scrapling(
+        self,
+        response: Optional[SearchResponse],
+        *,
+        max_enrich: int = 2,
+    ) -> Optional[SearchResponse]:
+        """Enrich short search snippets using lightweight Scrapling Selector extraction."""
+        if (
+            not self.scrapling_enrich_enabled
+            or response is None
+            or not response.success
+            or not response.results
+        ):
+            return response
+
+        try:
+            from src.scrapling_fetcher import fetch_article_text
+        except Exception as exc:
+            logger.debug("Scrapling snippet enricher import failed: %s", exc)
+            return response
+
+        enriched_count = 0
+        for item in response.results:
+            if enriched_count >= max_enrich:
+                break
+            current_snippet = str(item.snippet or "").strip()
+            url = str(item.url or "").strip()
+            if not url.startswith(("http://", "https://")) or len(current_snippet) >= 90:
+                continue
+            try:
+                extracted = fetch_article_text(url, timeout=4, max_chars=450).strip()
+                if extracted and len(extracted) > len(current_snippet):
+                    item.snippet = extracted[:450]
+                    enriched_count += 1
+            except Exception as exc:
+                logger.debug("Scrapling snippet enrich skipped for %s: %s", url, exc)
+
+        return response
+
     def search_stock_news(
         self,
         stock_code: str,
@@ -4371,6 +4522,9 @@ class SearchService:
                             prefer_chinese=prefer_chinese,
                         )
                     )
+                elif isinstance(provider, ScraplingFinanceProvider):
+                    search_kwargs["stock_code"] = stock_code
+                    search_kwargs["stock_name"] = stock_name
 
                 started_at = time.monotonic()
                 try:
@@ -4466,6 +4620,7 @@ class SearchService:
                             provider.name,
                             stats["direct_count"],
                         )
+                        self._enrich_response_with_scrapling(limited_response)
                         self._put_cache(cache_key, limited_response)
                         return limited_response
 
@@ -4525,6 +4680,7 @@ class SearchService:
                         )
 
             if best_ranked_response is not None:
+                self._enrich_response_with_scrapling(best_ranked_response)
                 self._put_cache(cache_key, best_ranked_response)
                 return best_ranked_response
 
@@ -4809,6 +4965,14 @@ class SearchService:
                     days=request_days,
                     topic=dim['tavily_topic'],
                 )
+            elif isinstance(provider, ScraplingFinanceProvider):
+                response = provider.search(
+                    dim['query'],
+                    max_results=provider_max_results,
+                    days=request_days,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                )
             else:
                 response = provider.search(
                     dim['query'],
@@ -4859,6 +5023,7 @@ class SearchService:
                 filtered_response,
                 max_results=target_per_dimension,
             )
+            self._enrich_response_with_scrapling(filtered_response)
             results[dim['name']] = filtered_response
             search_count += 1
             
@@ -4874,7 +5039,53 @@ class SearchService:
             
             # 短暂延迟避免请求过快
             time.sleep(0.5)
-        
+
+        # Supplement official Eastmoney announcements for A-shares when Scrapling finance is enabled
+        existing_ann = results.get("announcements")
+        if (
+            self.scrapling_finance_enabled
+            and not is_foreign
+            and not is_index_etf
+            and (existing_ann is None or not existing_ann.results)
+        ):
+            try:
+                from src.scrapling_fetcher import _extract_a_share_code, fetch_eastmoney_stock_announcements
+                a_code = _extract_a_share_code(stock_code)
+                if a_code:
+                    ann_items = fetch_eastmoney_stock_announcements(a_code, max_results=target_per_dimension)
+                    if ann_items:
+                        ann_resp = SearchResponse(
+                            query=f"{stock_name} {a_code} 公司公告",
+                            results=[
+                                SearchResult(
+                                    title=str(it.get("title") or "").strip(),
+                                    snippet=str(it.get("snippet") or "").strip(),
+                                    url=str(it.get("url") or "").strip(),
+                                    source=str(it.get("source") or "东方财富公告").strip(),
+                                    published_date=it.get("published_date"),
+                                )
+                                for it in ann_items
+                                if it.get("title") and it.get("url")
+                            ],
+                            provider="ScraplingFinance",
+                            success=True,
+                        )
+                        ann_resp.mark_retrieved()
+                        ann_filtered = self._filter_news_response(
+                            ann_resp,
+                            search_days=search_days,
+                            max_results=target_per_dimension,
+                            deduplicate=True,
+                            log_scope=f"{stock_code}:ScraplingFinance:announcements",
+                        )
+                        if ann_filtered.results:
+                            results["announcements"] = self._limit_search_response(
+                                ann_filtered,
+                                max_results=target_per_dimension,
+                            )
+            except Exception as exc:
+                logger.debug("Scrapling announcement supplement skipped for %s: %s", stock_code, exc)
+
         return results
     
     def format_intel_report(self, intel_results: Dict[str, SearchResponse], stock_name: str) -> str:
@@ -5187,6 +5398,8 @@ def get_search_service() -> SearchService:
                     searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
+                    scrapling_finance_enabled=bool(getattr(config, "scrapling_finance_enabled", False)),
+                    scrapling_enrich_enabled=bool(getattr(config, "scrapling_enrich_enabled", False)),
                 )
     
     return _search_service

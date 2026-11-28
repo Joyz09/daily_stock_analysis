@@ -108,6 +108,8 @@ def build_market_review_runtime(
             searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
             news_max_age_days=getattr(config, "news_max_age_days", 3),
             news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
+            scrapling_finance_enabled=bool(getattr(config, "scrapling_finance_enabled", False)),
+            scrapling_enrich_enabled=bool(getattr(config, "scrapling_enrich_enabled", False)),
         )
 
     analyzer = None

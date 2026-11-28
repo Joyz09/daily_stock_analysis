@@ -5,6 +5,7 @@ Search tools — wraps SearchService methods as agent-callable tools.
 Tools:
 - search_stock_news: search latest stock news
 - search_comprehensive_intel: multi-dimensional intelligence search
+- fetch_webpage_content: extract clean article/announcement text from a public URL
 """
 
 import logging
@@ -34,6 +35,13 @@ _INTEL_READ_POLICY = ToolPolicy.declared(
     side_effects=["network_read", "db_write_cache"],
     permissions=["intel:read"],
     scope_dimensions=["stock"],
+    supported_asset_types=("stock", "index"),
+)
+_WEB_READ_POLICY = ToolPolicy.declared(
+    read_only=True,
+    side_effects=["network_read"],
+    permissions=["news:read"],
+    scope_dimensions=[],
     supported_asset_types=("stock", "index"),
 )
 
@@ -286,7 +294,55 @@ search_comprehensive_intel_tool = ToolDefinition(
 )
 
 
+# ============================================================
+# fetch_webpage_content
+# ============================================================
+
+def _handle_fetch_webpage_content(url: str, max_chars: int = 2000) -> dict:
+    """Fetch and extract clean text from a public financial webpage or announcement URL."""
+    if _stock_run_cancelled():
+        return {"success": False, "url": url, "error": "Stock analysis timed out before fetching webpage"}
+
+    try:
+        clamped_max_chars = max(200, min(5000, int(max_chars if max_chars is not None else 2000)))
+    except (TypeError, ValueError):
+        clamped_max_chars = 2000
+
+    from src.scrapling_fetcher import extract_webpage_content
+    result = extract_webpage_content(str(url or ""), max_chars=clamped_max_chars)
+
+    if _stock_run_cancelled():
+        return {"success": False, "url": url, "error": "Stock analysis timed out while fetching webpage"}
+
+    return result
+
+
+fetch_webpage_content_tool = ToolDefinition(
+    name="fetch_webpage_content",
+    description="Fetch a public http(s) news article or announcement URL and extract clean main text "
+                "using lightweight Scrapling HTML parsing (no browser runtime).",
+    parameters=[
+        ToolParameter(
+            name="url",
+            type="string",
+            description="Public http/https webpage or announcement URL to read.",
+        ),
+        ToolParameter(
+            name="max_chars",
+            type="integer",
+            description="Maximum characters to return (200-5000, default 2000).",
+            required=False,
+            default=2000,
+        ),
+    ],
+    handler=_handle_fetch_webpage_content,
+    category="search",
+    policy=_WEB_READ_POLICY,
+)
+
+
 ALL_SEARCH_TOOLS = [
     search_stock_news_tool,
     search_comprehensive_intel_tool,
+    fetch_webpage_content_tool,
 ]

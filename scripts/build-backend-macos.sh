@@ -53,6 +53,9 @@ log "Checking Futu SDK availability..."
 log "Checking orjson availability..."
 "${PYTHON_BIN}" -c "import orjson"
 
+log "Checking Scrapling Selector and curl_cffi availability..."
+"${PYTHON_BIN}" -c "from scrapling.parser import Selector; import curl_cffi.requests"
+
 log "Checking fin_primitives availability..."
 "${PYTHON_BIN}" -c "import fin_primitives"
 
@@ -106,6 +109,11 @@ hidden_imports=(
   "src.services.screening.pipeline"
   "orjson"
   "fin_primitives"
+  "src.scrapling_fetcher"
+  "scrapling"
+  "scrapling.parser"
+  "curl_cffi"
+  "curl_cffi.requests"
   "uvicorn.logging"
   "uvicorn.loops"
   "uvicorn.loops.auto"
@@ -129,6 +137,8 @@ cmd+=("--collect-all" "src.services.screening")
 cmd+=("--collect-all" "futu")
 cmd+=("--collect-all" "py_mini_racer")
 cmd+=("--collect-all" "fin_primitives")
+cmd+=("--collect-all" "scrapling")
+cmd+=("--collect-all" "curl_cffi")
 cmd+=("--add-data" "src/services/screening/strategies:src/services/screening/strategies")
 cmd+=("${hidden_import_args[@]}" "main.py")
 
@@ -157,7 +167,7 @@ if ! "${packaged_entry}" --help >/tmp/dsa-packaged-help.log 2>&1; then
   exit 1
 fi
 
-for module in src.services.screening.pipeline futu orjson py_mini_racer; do
+for module in src.services.screening.pipeline futu orjson py_mini_racer src.scrapling_fetcher scrapling.parser curl_cffi.requests; do
   if DSA_PACKAGED_IMPORT_PROBE="${module}" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
     cat /tmp/dsa-packaged-import.log
   else
