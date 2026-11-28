@@ -103,18 +103,33 @@ jobs:
           fi
           app_bundle="${app_candidates[0]}"
 
-          # Sign inner Mach-O libraries/executables (e.g., PyInstaller & curl_cffi binaries) bottom-up first,
-          # then nested frameworks/helpers, then the outer .app bundle so Apple Silicon AMFI/Gatekeeper sees a valid ad-hoc seal.
-          while IFS= read -r -d '' bin_file; do
-            if file -b "${bin_file}" | grep -q "Mach-O"; then
-              codesign --force --sign - "${bin_file}"
+          # Sign strictly bottom-up without ever touching outer Contents/MacOS/* directly first:
+          # 1) PyInstaller / curl_cffi shared libs and standalone executables inside Contents/Resources
+          while IFS= read -r -d '' res_lib; do
+            if file -b "${res_lib}" | grep -q "Mach-O"; then
+              codesign --force --sign - "${res_lib}"
             fi
-          done < <(find "${app_bundle}/Contents" -type f -print0)
+          done < <(find "${app_bundle}/Contents/Resources" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
 
+          while IFS= read -r -d '' res_bin; do
+            if file -b "${res_bin}" | grep -q "Mach-O"; then
+              codesign --force --sign - "${res_bin}"
+            fi
+          done < <(find "${app_bundle}/Contents/Resources" -type f ! -name "*.dylib" ! -name "*.so" ! -path "*.framework/*" ! -path "*.app/*" -print0)
+
+          # 2) Leaf Mach-O helpers and libraries inside Contents/Frameworks (never framework main binaries yet)
+          while IFS= read -r -d '' fw_leaf; do
+            if file -b "${fw_leaf}" | grep -q "Mach-O"; then
+              codesign --force --sign - "${fw_leaf}"
+            fi
+          done < <(find "${app_bundle}/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" -o -path "*/Libraries/*" -o -path "*/Helpers/*" -o -path "*/Resources/*" \) -print0)
+
+          # 3) Nested bundles bottom-up (.xpc / .appex / .framework / .app)
           while IFS= read -r -d '' nested_bundle; do
             codesign --force --sign - "${nested_bundle}"
-          done < <(find "${app_bundle}/Contents" -depth \( -name "*.framework" -o -name "*.app" -o -name "*.xpc" \) -print0)
+          done < <(find "${app_bundle}/Contents" -depth -type d \( -name "*.xpc" -o -name "*.appex" -o -name "*.framework" -o -name "*.app" \) -print0)
 
+          # 4) Outer .app bundle seal and strict verification
           codesign --force --sign - "${app_bundle}"
           codesign --verify --deep --strict --verbose=2 "${app_bundle}"
 
