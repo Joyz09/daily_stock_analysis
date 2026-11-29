@@ -114,6 +114,9 @@ hidden_imports=(
   "scrapling.parser"
   "curl_cffi"
   "curl_cffi.requests"
+  "litellm"
+  "litellm.router"
+  "litellm.main"
   "uvicorn.logging"
   "uvicorn.loops"
   "uvicorn.loops.auto"
@@ -167,7 +170,7 @@ if ! "${packaged_entry}" --help >/tmp/dsa-packaged-help.log 2>&1; then
   exit 1
 fi
 
-for module in src.services.screening.pipeline futu orjson py_mini_racer src.scrapling_fetcher scrapling.parser curl_cffi.requests; do
+for module in src.services.screening.pipeline futu orjson py_mini_racer src.scrapling_fetcher scrapling.parser curl_cffi.requests litellm; do
   if DSA_PACKAGED_IMPORT_PROBE="${module}" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
     cat /tmp/dsa-packaged-import.log
   else

@@ -70,6 +70,9 @@ if _packaged_import_probe:
             registry = probe_module.get_tool_registry()
             if not any(name.startswith("fxmacrodata_") for name in registry.list_names()):
                 raise RuntimeError("FXMacroData tools are missing from the agent tool registry")
+        elif _packaged_import_probe == "litellm":
+            if not hasattr(probe_module, "Router") or not callable(getattr(probe_module, "completion", None)):
+                raise RuntimeError("litellm package is missing Router or completion")
     except Exception as exc:
         print(
             f"ERROR: packaged runtime probe failed for {_packaged_import_probe}: {exc}",

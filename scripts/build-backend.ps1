@@ -105,6 +105,9 @@ $hiddenImports = @(
   'scrapling.parser',
   'curl_cffi',
   'curl_cffi.requests',
+  'litellm',
+  'litellm.router',
+  'litellm.main',
   'tiktoken',
   'tiktoken_ext',
   'tiktoken_ext.openai_public',
@@ -190,7 +193,7 @@ if (-not (Test-Path $packagedEntry)) {
 }
 $previousProbe = $env:DSA_PACKAGED_IMPORT_PROBE
 try {
-  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'src.agent.factory', 'fin_primitives', 'src.scrapling_fetcher', 'scrapling.parser', 'curl_cffi.requests')) {
+  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'src.agent.factory', 'fin_primitives', 'src.scrapling_fetcher', 'scrapling.parser', 'curl_cffi.requests', 'litellm')) {
     $env:DSA_PACKAGED_IMPORT_PROBE = $module
     $probeProcess = Start-Process -FilePath $packagedEntry -Wait -PassThru -WindowStyle Hidden
     if ($probeProcess.ExitCode -ne 0) {
